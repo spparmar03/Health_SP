@@ -1,4 +1,5 @@
 import HealthCard from "./HealthCard.jsx";
+import SearchBox from "./SearchBox.jsx";
 
 export default function App() {
   return (
@@ -6,6 +7,7 @@ export default function App() {
       <h1>FDE Lab</h1>
       <p>This page grows lab by lab. Lab 0 adds a health card, Lab 1 adds semantic search.</p>
       <HealthCard />
+      <SearchBox />
     </main>
   );
 }
