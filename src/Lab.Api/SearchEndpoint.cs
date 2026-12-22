@@ -1,30 +1,24 @@
+using System.ClientModel;
+using Azure;
 using Azure.AI.OpenAI;
 using Azure.Core;
+using Azure.Search.Documents;
+using Lab.Api.Services;
 using Npgsql;
-using Pgvector;
 
 namespace Lab.Api;
 
-/// <summary>One search hit. Score is cosine similarity (1 = same direction).</summary>
-public sealed record SearchResult(string Code, string Description, double Score);
-
-/// <summary>Lab 1: GET /api/search, semantic search over icd10_codes (pgvector).</summary>
+/// <summary>GET /api/search: validates the input and calls <see cref="SearchService"/>.</summary>
 public static class SearchEndpoint
 {
     private const int MaxQueryLength = 300;
     private const int MaxResults = 20;
 
-    // @q and @k are parameters. No schema: the login's default schema is used.
-    private const string Sql = """
-        SELECT code, description, 1 - (embedding <=> @q) AS score FROM icd10_codes
-        ORDER BY embedding <=> @q LIMIT @k
-        """;
-
-    /// <summary>Registers the Azure OpenAI client and the Postgres data source, once each. Needs a TokenCredential in DI.</summary>
+    /// <summary>Registers SearchService, its Azure clients and the Postgres data source, once each. Needs a TokenCredential in DI.</summary>
     public static IServiceCollection AddSearch(this IServiceCollection services)
     {
         services.AddSingleton(sp => new AzureOpenAIClient(
-            new Uri(Setting(sp.GetRequiredService<IConfiguration>(), "AzureOpenAI:Endpoint")),
+            new Uri(sp.GetRequiredService<IConfiguration>().Required("AzureOpenAI:Endpoint")),
             sp.GetRequiredService<TokenCredential>()));
 
         services.AddSingleton(sp =>
@@ -33,9 +27,9 @@ public static class SearchEndpoint
             var credential = sp.GetRequiredService<TokenCredential>();
             var connection = new NpgsqlConnectionStringBuilder
             {
-                Host = Setting(config, "Postgres:Host"),
-                Database = Setting(config, "Postgres:Database"),
-                Username = Setting(config, "Postgres:User"),
+                Host = config.Required("Postgres:Host"),
+                Database = config.Required("Postgres:Database"),
+                Username = config.Required("Postgres:User"),
                 SslMode = SslMode.Require,
                 MaxPoolSize = 5,
             };
@@ -49,39 +43,50 @@ public static class SearchEndpoint
                 failureRefreshInterval: TimeSpan.FromSeconds(10));
             return builder.Build();
         });
+
+        services.AddSingleton(sp =>
+        {
+            var config = sp.GetRequiredService<IConfiguration>();
+            return new SearchClient(
+                new Uri(config.Required("Search:Endpoint")),
+                config.Required("Search:IndexPrefix") + "-icd10",
+                sp.GetRequiredService<TokenCredential>());
+        });
+
+        services.AddSingleton<SearchService>();
+        services.AddHostedService<SearchSchemaSetup>();
         return services;
     }
 
     public static void MapSearch(this IEndpointRouteBuilder app) => app.MapGet("/api/search", SearchAsync);
 
     private static async Task<IResult> SearchAsync(
-        IConfiguration config, AzureOpenAIClient openAI, NpgsqlDataSource db, ILoggerFactory loggers,
-        CancellationToken ct, string? q = null, int k = 5)
+        SearchService search, ILoggerFactory loggers, CancellationToken ct, string? q = null, int k = 5, string mode = SearchService.DefaultMode,
+        double? minScore = null)
     {
         if (string.IsNullOrWhiteSpace(q) || q.Length > MaxQueryLength)
             return Results.BadRequest(new { error = $"q is required and must be at most {MaxQueryLength} characters" });
         if (k is < 1 or > MaxResults)
             return Results.BadRequest(new { error = $"k must be from 1 to {MaxResults}" });
+        if (!SearchService.Modes.Contains(mode))
+            return Results.BadRequest(new { error = $"mode must be one of: {string.Join(", ", SearchService.Modes)}" });
 
-        var embedding = await openAI.GetEmbeddingClient(Setting(config, "AzureOpenAI:EmbeddingDeployment"))
-            .GenerateEmbeddingAsync(q, cancellationToken: ct);
-
-        await using var command = db.CreateCommand(Sql);
-        command.Parameters.AddWithValue("q", new Vector(embedding.Value.ToFloats()));
-        command.Parameters.AddWithValue("k", k);
-
-        var results = new List<SearchResult>();
-        await using (var reader = await command.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct))
-                results.Add(new SearchResult(reader.GetString(0), reader.GetString(1), reader.GetDouble(2)));
-
-        // Never log the query itself: it may contain patient-like text.
-        loggers.CreateLogger("Lab.Api.Search").LogInformation(
-            "Search: query length {QueryLength}, {ResultCount} results", q.Length, results.Count);
-        return Results.Ok(results);
+        try
+        {
+            return Results.Ok(await search.SearchAsync(mode, q, k, minScore, ct));
+        }
+        // RequestFailedException comes from Azure AI Search, ClientResultException from Azure OpenAI.
+        catch (Exception e) when (e is RequestFailedException or ClientResultException)
+        {
+            // Status only: the error text can repeat parts of the query.
+            var status = (e as RequestFailedException)?.Status ?? ((ClientResultException)e).Status;
+            loggers.CreateLogger("Lab.Api.Search").LogError("Azure call failed with status {Status}", status);
+            return Results.Json(new { error = "Azure search request failed" }, statusCode: StatusCodes.Status502BadGateway);
+        }
     }
 
-    private static string Setting(IConfiguration config, string key)
+    /// <summary>Reads a setting, or throws if it is missing or still a placeholder from the example file.</summary>
+    internal static string Required(this IConfiguration config, string key)
     {
         var value = config[key];
         return string.IsNullOrWhiteSpace(value) || value.Contains('<')

@@ -1,6 +1,9 @@
 import { useState } from "react";
 
 // Calls GET /api/search (proxied by Vite to the C# API) and shows the matching ICD-10 codes.
+// Uses Azure AI Search for now, because Postgres (the API's default mode) is not reachable from the office network.
+const SEARCH_MODE = "azure-vector";
+
 export default function SearchBox() {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState(null); // null = nothing searched yet
@@ -15,7 +18,7 @@ export default function SearchBox() {
     setError("");
     setResults(null);
     try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}&k=5`);
+      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}&k=5&mode=${SEARCH_MODE}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       setResults(await res.json());
     } catch (e) {
